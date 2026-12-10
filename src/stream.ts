@@ -386,7 +386,13 @@ export function streamClaudeCode(
         initialSystemMessages,
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
-        sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
+        // A cache-warming replay repeats the last request; with a sessionId it would take the retained process, fail to
+        // continue it and close it. Without one it runs on a one-shot process and leaves the retained one alone.
+        sessionId:
+          options?.cacheRetention === "none" ||
+          (options as { disableContinuation?: boolean } | undefined)?.disableContinuation
+            ? undefined
+            : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);

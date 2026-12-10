@@ -3,7 +3,7 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { closeClaudeProcesses } from "../src/claude-cli.ts";
+import { cachedClaudeProcessCount, closeClaudeProcesses } from "../src/claude-cli.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { streamClaudeCode } from "../src/stream.ts";
 
@@ -90,6 +90,75 @@ for await (const line of input) {
       message.content.map((block) => (block.type === "toolCall" ? [block.name, block.arguments] : block.type)),
       [[expectedName, { query: "*" }]],
     );
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a cache-warming replay leaves the session's retained Claude process for the next request", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
+  const executable = join(root, "fake-claude.mjs");
+  // Answers every query with its own pid, so each reply names the process that served it.
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
+  process.exit(0);
+}
+const echoUuid = frame => frame.uuid ? {user_message_uuids: [frame.uuid]} : {};
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request" && frame.request?.subtype === "initialize") {
+    console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
+    continue;
+  }
+  if (frame.shouldQuery === false) {
+    console.log(JSON.stringify({type: "result", num_turns: 0, ...echoUuid(frame)}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
+  const text = String(process.pid);
+  const events = [
+    {type: "message_start", message: {id: "m_" + text, role: "assistant", content: [], usage}},
+    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
+    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text}},
+    {type: "content_block_stop", index: 0},
+    {type: "message_delta", delta: {stop_reason: "end_turn"}, usage},
+    {type: "message_stop"}
+  ];
+  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_" + text, role: "assistant", content: [{type: "text", text}], stop_reason: "end_turn", usage}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage, ...echoUuid(frame)}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  try {
+    const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+    const options = { env: { PI_CLAUDE_CODE_COMMAND: executable }, timeoutMs: 5_000, sessionId: "warm-session" };
+    const servedBy = async (messages: unknown[], extra: object = {}) => {
+      const message = await streamClaudeCode(model, { systemPrompt: "system", messages } as never, { ...options, ...extra } as never).result();
+      assert.equal(message.stopReason, "stop", message.errorMessage);
+      return message;
+    };
+    const one = { role: "user", content: [{ type: "text", text: "one" }], timestamp: 0 };
+    const first = await servedBy([one]);
+    const retained = (first.content[0] as { text: string }).text;
+    assert.equal(cachedClaudeProcessCount(), 1);
+
+    const warm = await servedBy([one], { maxTokens: 1, disableContinuation: true });
+    assert.notEqual((warm.content[0] as { text: string }).text, retained);
+    assert.equal(cachedClaudeProcessCount(), 1);
+
+    const next = await servedBy([one, first, { role: "user", content: [{ type: "text", text: "two" }], timestamp: 0 }]);
+    assert.equal((next.content[0] as { text: string }).text, retained);
   } finally {
     await closeClaudeProcesses();
     await rm(root, { recursive: true, force: true });
