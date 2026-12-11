@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +12,12 @@ const PRIVACY_FLAGS = [
   "DISABLE_GROWTHBOOK",
 ] as const;
 
+const AUTH_SETTINGS = {
+  ANTHROPIC_AUTH_TOKEN: "configured-auth-token",
+  ANTHROPIC_BASE_URL: "https://configured.example",
+  CLAUDE_CODE_SHELL_PREFIX: "must-not-be-inherited",
+} as const;
+
 const SAFETY_FLAGS = [
   "DISABLE_AUTOUPDATER",
   "DISABLE_FEEDBACK_COMMAND",
@@ -23,11 +29,14 @@ test("model discovery allows the served catalog while preserving explicit privac
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-discovery-"));
   const script = join(root, "fake-claude.mjs");
   const environmentLog = join(root, "environment.json");
+  const configDir = join(root, "config");
+  await mkdir(configDir);
+  await writeFile(join(configDir, "settings.json"), JSON.stringify({ env: AUTH_SETTINGS }));
   await writeFile(script, `#!/usr/bin/env node
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import readline from "node:readline";
-const names = ${JSON.stringify([...PRIVACY_FLAGS, ...SAFETY_FLAGS])};
+const names = ${JSON.stringify([...PRIVACY_FLAGS, ...SAFETY_FLAGS, ...Object.keys(AUTH_SETTINGS)])};
 writeFileSync(process.env.ENVIRONMENT_LOG, JSON.stringify(Object.fromEntries(names.map(name => [name, process.env[name]]))));
 const args = process.argv.slice(2);
 assert.equal(args[args.indexOf("--setting-sources") + 1], "");
@@ -62,6 +71,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     ...Object.fromEntries(PRIVACY_FLAGS.map((name) => [name, undefined])),
     PI_CLAUDE_CODE_COMMAND: executable,
     ENVIRONMENT_LOG: environmentLog,
+    PI_CLAUDE_CODE_CONFIG_DIR: configDir,
   };
   try {
     await t.test("discovers models beyond the built-in lineup without enabling updates or uploads", async () => {
@@ -70,6 +80,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       const env = JSON.parse(await readFile(environmentLog, "utf8"));
       for (const name of PRIVACY_FLAGS) assert.equal(env[name], undefined, name);
       for (const name of SAFETY_FLAGS) assert.equal(env[name], "1", name);
+      assert.equal(env.ANTHROPIC_AUTH_TOKEN, AUTH_SETTINGS.ANTHROPIC_AUTH_TOKEN);
+      assert.equal(env.ANTHROPIC_BASE_URL, AUTH_SETTINGS.ANTHROPIC_BASE_URL);
+      assert.equal(env.CLAUDE_CODE_SHELL_PREFIX, undefined);
     });
 
     for (const name of PRIVACY_FLAGS) {

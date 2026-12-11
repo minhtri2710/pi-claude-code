@@ -162,15 +162,14 @@ export class TurnRelay {
     requestBetas: string[] = [],
   ) {
     this.upstream = new URL(upstream);
-    const loopback = ["127.0.0.1", "::1", "localhost"].includes(this.upstream.hostname);
     if (
-      (this.upstream.protocol !== "https:" && !(this.upstream.protocol === "http:" && loopback)) ||
+      !["https:", "http:"].includes(this.upstream.protocol) ||
       this.upstream.username ||
       this.upstream.password ||
       this.upstream.search ||
       this.upstream.hash
     ) {
-      throw new Error("Claude Code upstream must be HTTPS or a loopback HTTP fixture");
+      throw new Error("Claude Code upstream must be an HTTP(S) URL without credentials, query, or fragment");
     }
     this.capture = new AnthropicCapture(onEvent);
     this.transformRequest = transformRequest;

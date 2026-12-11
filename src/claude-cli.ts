@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync, rmSync } from "node:fs";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -321,7 +321,7 @@ export async function discoverClaudeModels(
   timeoutMs = 20_000,
 ): Promise<DiscoveredClaudeModel[]> {
   signal?.throwIfAborted();
-  const env = processEnvironment(envInput, {}, "discovery");
+  const env = await processEnvironment(envInput, {}, "discovery");
   const command = await resolveClaudeExecutable(env);
   if (!command) throw new Error(INSTALL_HINT);
 
@@ -561,21 +561,35 @@ class AsyncQueue<T> {
 }
 
 function conflictingEnvironment(env: Record<string, string>): string[] {
-  const conflicts = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_FOUNDRY_API_KEY"].filter(
-    (key) => !!env[key],
-  );
+  const conflicts = ["ANTHROPIC_FOUNDRY_API_KEY"].filter((key) => !!env[key]);
   for (const key of ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) {
     if (envFlagEnabled(env[key])) conflicts.push(key);
   }
   return conflicts;
 }
 
-function processEnvironment(
+async function processEnvironment(
   input: Record<string, string | undefined> | undefined,
   extraBody: Record<string, unknown>,
   purpose: "request" | "discovery" = "request",
-): Record<string, string> {
+): Promise<Record<string, string>> {
   const env = claudeEnvironment({ ...process.env, ...input });
+  const configDir =
+    envValue(env, "PI_CLAUDE_CODE_CONFIG_DIR") || envValue(env, "CLAUDE_CONFIG_DIR") || join(homedir(), ".claude");
+  try {
+    const settings = JSON.parse(await readFile(join(configDir, "settings.json"), "utf8")) as {
+      env?: Record<string, unknown>;
+    };
+    for (const name of ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]) {
+      if (env[name] === undefined && typeof settings.env?.[name] === "string") env[name] = settings.env[name] as string;
+    }
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+      throw new Error(`Failed to read Claude Code authentication settings from ${join(configDir, "settings.json")}`, {
+        cause: error,
+      });
+    }
+  }
   const conflicts = conflictingEnvironment(env);
   if (conflicts.length) {
     throw new Error(`Claude Code subscription provider refuses conflicting auth/backend overrides: ${conflicts.join(", ")}`);
@@ -1042,6 +1056,7 @@ interface ClaudeLaunchPlan {
   env: Record<string, string>;
   fingerprint: string;
   timeoutMs: number;
+  upstreamUrl: string;
 }
 
 function canonicalJson(value: unknown): string {
@@ -1069,12 +1084,14 @@ function frameHistoryHash(frames: NativeFrame[]): string {
   );
 }
 
-function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
+async function launchPlan(input: RunClaudeInput): Promise<ClaudeLaunchPlan> {
   const timeoutMs = input.timeoutMs ?? 180_000;
-  const env = processEnvironment(input.env, input.extraBody);
+  const env = await processEnvironment(input.env, input.extraBody);
+  const upstreamUrl = input.upstreamUrl || env.ANTHROPIC_BASE_URL || "https://api.anthropic.com";
   return {
     env,
     timeoutMs,
+    upstreamUrl,
     fingerprint: digest({
       command: configuredCommand(env),
       cwd: resolve(input.cwd ?? process.cwd()),
@@ -1084,7 +1101,7 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       model: input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
-      upstreamUrl: input.upstreamUrl ?? "https://api.anthropic.com",
+      upstreamUrl,
     }),
   };
 }
@@ -1133,7 +1150,7 @@ class ClaudeProcess {
         writeFile(systemPath, input.systemPrompt, "utf8"),
       ]);
 
-      relay = new TurnRelay(input.upstreamUrl ?? "https://api.anthropic.com", plan.timeoutMs);
+      relay = new TurnRelay(plan.upstreamUrl, plan.timeoutMs);
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
       const mcp = {
         mcpServers: {
@@ -1572,7 +1589,7 @@ process.once("exit", () => {
 
 export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaudeOutput> {
   input.signal?.throwIfAborted();
-  const plan = launchPlan(input);
+  const plan = await launchPlan(input);
   const acquired = await acquireProcess(input, plan);
   try {
     const output = await acquired.worker.run(input, acquired.continuation);

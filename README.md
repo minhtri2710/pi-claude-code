@@ -115,9 +115,12 @@ usage quota and rate limits, the same as any other Claude Code usage. The
 extension does not give you separate or unlimited usage.
 
 The extension ignores `ANTHROPIC_API_KEY` in Claude Code child processes without
-changing your environment. To avoid silently changing how you're authenticated
-or billed, it still rejects auth-token, proxy, Bedrock, Vertex, or Foundry
-overrides for Claude Code.
+changing your environment. It uses `ANTHROPIC_AUTH_TOKEN` and
+`ANTHROPIC_BASE_URL` from the environment or Claude Code's `settings.json`,
+forwarding requests through its local relay to that endpoint. HTTPS is
+recommended; HTTP endpoints are allowed, but send the bearer token unencrypted
+over the network. Other proxy, Bedrock, Vertex, or Foundry overrides remain
+unsupported.
 
 ## Limitations
 

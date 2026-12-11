@@ -31,9 +31,12 @@ as a subscription. The provider also declares an `oauth` method, marked
 starts a flow; it tells the user to run `claude auth login`.
 
 Claude Code child processes do not inherit `ANTHROPIC_API_KEY`. The parent
-environment is unchanged. Inherited auth-token, proxy, Bedrock, Vertex, and
-Foundry overrides are still rejected to avoid silently changing authentication
-or billing.
+environment is unchanged. `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` are
+read from the environment or Claude Code's user `settings.json`; the token is
+used only by the worker and the relay forwards requests to the configured
+endpoint. HTTPS is recommended. HTTP endpoints are allowed, so their bearer
+tokens travel unencrypted over the network. Other proxy, Bedrock, Vertex, and
+Foundry overrides remain rejected.
 
 ## Usage-credit guard
 
@@ -56,7 +59,10 @@ for more than five minutes.
 ## Local turn relay
 
 Each Claude Code worker receives an `ANTHROPIC_BASE_URL` that points to a
-random, loopback-only HTTP route owned by this extension.
+random, loopback-only HTTP route owned by this extension. The relay forwards
+requests to the configured `ANTHROPIC_BASE_URL` upstream, or Anthropic's API
+when no endpoint is configured. HTTP upstreams are permitted for configured
+gateways; TLS is the operator's responsibility.
 
 The relay exists because Pi, rather than Claude Code, owns the agent loop and
 tool execution. In particular, it:

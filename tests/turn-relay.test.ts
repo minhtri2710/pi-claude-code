@@ -91,6 +91,17 @@ test("relays one upstream Messages request and captures its SSE response", async
   }
 });
 
+test("accepts configured non-loopback HTTP endpoints but rejects unsafe URL forms", async () => {
+  const relay = new TurnRelay("http://192.0.2.1:8317");
+  try {
+    assert.throws(() => new TurnRelay("ftp://192.0.2.1:8317"), /HTTP\(S\) URL/);
+    assert.throws(() => new TurnRelay("http://user:secret@192.0.2.1:8317"), /HTTP\(S\) URL/);
+    assert.throws(() => new TurnRelay("http://192.0.2.1:8317?token=x"), /HTTP\(S\) URL/);
+  } finally {
+    await relay.close();
+  }
+});
+
 test("surfaces an error event from an otherwise successful SSE stream", async () => {
   const upstream = http.createServer(async (request, response) => {
     for await (const _chunk of request);

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import * as http from "node:http";
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   cachedClaudeProcessCount,
@@ -19,6 +19,12 @@ import { prepareFrames } from "../src/transcript.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
+
+const testClaudeConfigDir = await mkdtemp(join(tmpdir(), "pi-claude-code-config-"));
+process.env.CLAUDE_CONFIG_DIR = testClaudeConfigDir;
+after(async () => {
+  await rm(testClaudeConfigDir, { recursive: true, force: true });
+});
 
 const text = (value: string): Block => ({ type: "text", text: value });
 const memory = "<system-reminder>[MEMORY.md contents]</system-reminder>";
@@ -589,8 +595,6 @@ const userFrame = (text: string) => ({
 });
 
 for (const key of [
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_BASE_URL",
   "ANTHROPIC_FOUNDRY_API_KEY",
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
@@ -1004,6 +1008,90 @@ for await (const line of input) {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("forwards configured Claude auth through the local relay", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-auth-"));
+  const configDir = join(root, "config");
+  const projectDir = join(root, "project");
+  const executable = join(root, "fake-claude.mjs");
+  const token = "claude-code-auth-test-token";
+  let requests = 0;
+  await Promise.all([mkdir(configDir, { recursive: true }), mkdir(projectDir, { recursive: true })]);
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+  method: "POST",
+  headers: {authorization: "Bearer " + process.env.ANTHROPIC_AUTH_TOKEN},
+  body: JSON.stringify({messages: [{role: "user", content: [{type: "text", text: "hi"}]}]}),
+});
+await response.text();
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user") continue;
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_auth", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage: {input_tokens: 2, output_tokens: 1}}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage: {input_tokens: 2, output_tokens: 1}}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  const server = http.createServer(async (request, response) => {
+    requests++;
+    assert.equal(request.url, "/v1/messages");
+    assert.equal(request.headers.authorization, `Bearer ${token}`);
+    for await (const _chunk of request);
+    const usage = { input_tokens: 2, output_tokens: 1 };
+    const events = [
+      { type: "message_start", message: { id: "m_auth", role: "assistant", content: [], usage } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+      { type: "message_stop" },
+    ];
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of events) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    response.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  await writeFile(
+    join(configDir, "settings.json"),
+    JSON.stringify({
+      env: {
+        ANTHROPIC_AUTH_TOKEN: token,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`,
+      },
+    }),
+  );
+  try {
+    const result = await runClaudeRequest({
+      model: "sonnet",
+      cwd: projectDir,
+      frames: [userFrame("hi")],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: {},
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_CONFIG_DIR: configDir },
+      timeoutMs: 5_000,
+    });
+    assert.equal(result.message.id, "m_auth");
+    assert.equal(result.message.stop_reason, "end_turn");
+    assert.equal(requests, 1);
+  } finally {
+    await closeClaudeProcesses();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("reports a dropped upstream stream as a retryable error", async () => {
   // Anthropic answers 200, starts streaming, then the connection drops.
