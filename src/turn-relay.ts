@@ -213,6 +213,12 @@ export class TurnRelay {
     this.server.closeAllConnections?.();
   }
 
+  /** Let the listening server keep the event loop alive, or not. */
+  hold(active: boolean): void {
+    if (active) this.server.ref();
+    else this.server.unref();
+  }
+
   async start(): Promise<string> {
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => reject(error);

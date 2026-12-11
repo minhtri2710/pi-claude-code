@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, existsSync } from "node:fs";
+import { constants as fsConstants, existsSync, rmSync } from "node:fs";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
@@ -1237,6 +1237,21 @@ class ClaudeProcess {
     const remainingLifetime = CLAUDE_PROCESS_MAX_AGE_MS - (this.lastUsed - this.createdAt);
     this.expiryTimer = setTimeout(expire, Math.max(0, remainingLifetime));
     this.expiryTimer.unref?.();
+    this.hold(false);
+  }
+
+  /**
+   * An idle retained process must not keep Pi alive: pi-durable's session
+   * cleanup cannot reach this cache while pi-ai is loaded twice, so Pi would
+   * otherwise wait for the expiry. The exit handler below kills it instead.
+   */
+  hold(active: boolean): void {
+    const method = active ? "ref" : "unref";
+    this.child[method]();
+    for (const stream of [this.child.stdin, this.child.stdout, this.child.stderr]) {
+      (stream as { ref?(): void; unref?(): void } | null)?.[method]?.();
+    }
+    this.relay.hold(active);
   }
 
   commit(input: RunClaudeInput, message: NativeMessage): boolean {
@@ -1417,6 +1432,16 @@ class ClaudeProcess {
     await rm(this.root, { recursive: true, force: true });
   }
 
+  /** Synchronous teardown for process exit, where async close cannot finish. */
+  killNow(): void {
+    this.closeNow();
+    try {
+      rmSync(this.root, { recursive: true, force: true });
+    } catch {
+      // Best effort while Pi exits.
+    }
+  }
+
   private closeNow(): void {
     if (this.closed) return;
     this.closed = true;
@@ -1481,6 +1506,7 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
     const cached = sessionId ? processCache.get(sessionId) : undefined;
     if (cached && !cached.busy) {
       cached.clearExpiryTimer();
+      cached.hold(true);
       if (
         cached.isAlive() &&
         !cached.isExpired() &&
@@ -1538,6 +1564,10 @@ export function cachedClaudeProcessCount(): number {
 
 registerSessionResourceCleanup((sessionId) => {
   void closeClaudeProcesses(sessionId);
+});
+
+process.once("exit", () => {
+  for (const worker of processCache.values()) worker.killNow();
 });
 
 export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaudeOutput> {
