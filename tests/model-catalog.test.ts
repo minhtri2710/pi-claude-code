@@ -7,6 +7,10 @@ import {
   supportsNativeToolChanges,
 } from "../src/model-catalog.ts";
 
+const { getCacheWarmingDelayMs, getPromptCacheTtlMs } = await import(
+  new URL("./core/cache-warmer.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href
+);
+
 test("fallback catalog matches Claude Code's selectable model families", () => {
   assert.deepEqual(
     CLAUDE_CODE_MODELS.map((model) => model.id),
@@ -59,4 +63,14 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   });
   assert.equal(future.id, "claude-future-1");
   assert.equal(future.cost.input, 0);
+});
+
+test("cache warming refreshes the 1-hour prompt cache entries Claude Code writes", () => {
+  const model = modelFromDiscovery({
+    value: "default",
+    resolvedModel: "claude-opus-5-5[1m]",
+    displayName: "Default (recommended)",
+    description: "Opus 5.5 with 1M context",
+  });
+  assert.equal(getCacheWarmingDelayMs(getPromptCacheTtlMs(model, {})), 3_240_000);
 });

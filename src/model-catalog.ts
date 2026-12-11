@@ -27,6 +27,9 @@ const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
 const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
 
+// Mirrors the cache_control ttl "1h" this provider writes on every prompt cache breakpoint.
+const PROMPT_CACHE: NonNullable<ClaudeCodeModel["promptCache"]> = { short: 3600, long: 3600 };
+
 const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   {
     value: "default",
@@ -147,7 +150,7 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel
     // adaptive models are assumed to be newer and therefore unable to disable thinking.
     builtin ? builtin.thinkingLevelMap?.off !== null : info.supportsAdaptiveThinking !== true,
   );
-  return builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
+  return { ...(builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id)), promptCache: PROMPT_CACHE };
 }
 
 export const CLAUDE_CODE_MODELS: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map(modelFromDiscovery);
